@@ -510,7 +510,13 @@ def test_openapi_documents_route_schemas_and_responses(client):
         "/api/v1/sessions",
         "/api/v1/sessions/{session_id}",
         "/api/v1/sessions/{session_id}/estimate",
+        "/api/v1/ingestion/runs",
+        "/api/v1/ingestion/jobs/{job_id}",
     }
+    runs = paths["/api/v1/ingestion/runs"]["post"]["responses"]
+    assert {"202", "400", "404", "422", "503"} <= set(runs)
+    job = paths["/api/v1/ingestion/jobs/{job_id}"]["get"]["responses"]
+    assert {"200", "404", "422"} <= set(job)
     operation = paths[ESTIMATE]["post"]
     assert {"200", "400", "422", "502"} <= set(operation["responses"])
     ref_400 = operation["responses"]["400"]["content"]["application/json"]["schema"]["$ref"]

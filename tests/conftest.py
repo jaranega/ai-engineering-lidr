@@ -27,6 +27,7 @@ from app.estimation.compute import compute_estimate
 from app.estimation.examples import example_result
 from app.estimation.render import render_markdown
 from app.estimation.schema import EstimationResult
+from app.ingestion import service as ingestion_service_module
 from app.main import app
 from app.prompts import loader as prompt_loader
 from app.services import cache as cache_module
@@ -62,6 +63,8 @@ def _clear_caches() -> None:
     moderation_module.get_moderator.cache_clear()
     prompt_loader._environment.cache_clear()
     session_service_module.get_session_store.cache_clear()
+    ingestion_service_module.get_ingestion_service.cache_clear()
+    # `build_analyzer` is deliberately NOT cleared: loading spaCy is the expensive step.
 
 
 CONFIG_ENV_VARS = (
@@ -87,6 +90,8 @@ CONFIG_ENV_VARS = (
     "MAX_ANCHORED_TURNS",
     "CRITIC_MODEL",
     "BOSS_MAX_ITERATIONS",
+    "CATALOG_PATH",
+    "INGESTION_DATA_ROOT",
 )
 
 
