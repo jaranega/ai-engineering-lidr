@@ -25,6 +25,7 @@ WORKDIR /app
 # Owned by root and read-only for the app user.
 COPY --from=builder /app/.venv /app/.venv
 COPY app/ /app/app/
+COPY data/ /app/data/
 
 USER app
 

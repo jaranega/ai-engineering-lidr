@@ -9,7 +9,8 @@ from fastapi import Depends, FastAPI
 from pydantic import ValidationError
 
 from app.config import Settings, configure_logging, format_config_error, get_settings
-from app.routers import estimations, sessions
+from app.ingestion.service import get_ingestion_service
+from app.routers import estimations, ingestion, sessions
 from app.schemas import HealthResponse
 from app.services.cache import ResponseCache, get_response_cache
 from app.services.llm_service import get_llm_provider
@@ -28,6 +29,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         raise RuntimeError(message) from None
     configure_logging(settings)
     get_llm_provider()
+    get_ingestion_service()
     if settings.fallback is None:
         logger.warning("llm_fallback_disabled", reason=settings.fallback_disabled_reason)
     if settings.debug_endpoints:
@@ -44,6 +46,7 @@ app = FastAPI(
 )
 app.include_router(estimations.router, prefix="/api/v1")
 app.include_router(sessions.router, prefix="/api/v1")
+app.include_router(ingestion.router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["health"], summary="Health check", response_model=HealthResponse)
