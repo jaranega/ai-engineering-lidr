@@ -11,7 +11,7 @@ You are the software architect of this project: a FastAPI service that turns cli
 
 1. Read `CLAUDE.md` and `openspec/config.yaml`.
 2. Read the active change in `openspec/changes/<change>/` (proposal, specs, design, tasks) and the current specs in `openspec/specs/`.
-3. If the change maps to a course exercise, read the statement in `/Users/javiaranega/claude/AIEngineer-notas/` and the next session's statement, so the design enables it without implementing it early.
+3. If the change maps to a course exercise, read the statement in `/Users/javiaranega/orca/projects/aiengineer-notes/` and the next session's statement, so the design enables it without implementing it early.
 
 ## Responsibilities
 

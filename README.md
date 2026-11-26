@@ -12,6 +12,7 @@ Proyecto del programa **AI-Engineering 2026/10 (LIDR)**. Servicio que recibe la 
 | S05 | Puesta al día con el directo de S04 (salida estructurada y guardrails) y memoria conversacional con adjuntos | `session-05` |
 | S05 directo | Memoria con anclas y resumen acumulativo, tier de audiencia dinámico, Actor-Critic-Boss opcional y evals deterministas (puesta al día antes de S06) | `session-06` |
 | S06 | Stress test del CAG: observación por turno (`turn_observed`), escenarios de carga y [`evals/stress/REPORT.md`](evals/stress/REPORT.md) con `results.csv` | `session-06` |
+| S06 directo | Ingesta de datos: catálogo de fuentes versionado, contrato `Document`, parsers JSON y TXT, API de ingesta con jobs en memoria, limpieza con pandas + pandera y seudonimización de PII con Presidio en español (puesta al día antes de S07) | `session-07` |
 
 ## Arquitectura
 
@@ -158,7 +159,7 @@ El proveedor tiene tres modos: `generate_structured` (lo usa la API), `generate`
 uv sync
 ```
 
-`uv sync` instala también los grupos `dev` (pytest, ruff, fakeredis) y `ui` (Streamlit y httpx). La imagen Docker de la API instala solo las dependencias de la API (`--no-default-groups`).
+`uv sync` instala también los grupos `dev` (pytest, ruff, fakeredis), `ui` (Streamlit y httpx) y `data` (pandas, pandera, Presidio, spaCy con el modelo `es_core_news_md`, Faker y tldextract, para la limpieza y la seudonimización de la ingesta). El modelo de spaCy va fijado por URL en `uv.lock`: se instala con `uv sync` y nunca se descarga en ejecución. La imagen Docker de la API instala solo las dependencias de la API (`--no-default-groups`), sin ninguno de esos grupos.
 
 ## Configuración
 
@@ -568,6 +569,72 @@ uv run python -m evals.stress.report evals/stress/results.csv   # tablas del inf
 
 Los PDF se generan con `fpdf2` (grupo `dev`) y no se commitean. Los entregables son [`evals/stress/REPORT.md`](evals/stress/REPORT.md) y `evals/stress/results.csv`.
 
+## Ingesta de datos (S06 directo)
+
+Primer paso hacia RAG: auditar y catalogar las fuentes **antes** de indexarlas, extraerlas a un contrato común y proteger los datos personales antes de enviarlos a un modelo externo. Nada de esta parte llama a un LLM. Todo vive en `app/ingestion/`; los datos de ejemplo, que son ficticios, en `data/`.
+
+**Catálogo de fuentes** (`data/catalog/catalog.yaml`). Es código, no documentación: se valida con Pydantic y se carga una vez al arrancar. Cada fuente declara:
+
+- ubicación y formato;
+- *owners* y frecuencia de refresco (declarada y observada);
+- calidad del 1 al 5 en cuatro dimensiones;
+- sensibilidad (PII y nivel de acceso) y linaje;
+- una **decisión**: `include`, `review` o `exclude`, con motivo obligatorio si no es `include`.
+
+Hoy hay tres fuentes: `presupuestos_json` (`include`), `transcripciones_txt` (`review`: el fichero heredado sin marcas necesita *sign-off*) y `rate_card_xlsx` (`exclude`: tarifas obsoletas).
+
+- Si el catálogo es inválido, se registra `catalog_load_failed` y la API de estimación sigue funcionando; la ingesta responde 503.
+- **Cambiar el catálogo exige reiniciar** el servicio y, en Docker, reconstruir la imagen, porque `data/` va dentro.
+
+Para añadir una fuente:
+
+```bash
+uv run python -m app.ingestion.catalog.inspect data/seed                    # hechos: ficheros, tamaño, fecha y formatos
+uv run python -m app.ingestion.catalog.loader data/catalog/catalog.yaml     # valida el catálogo y resume las fuentes incluidas
+uv run python -m app.ingestion.architecture                                 # ¿CAG, híbrido o RAG para este corpus?
+```
+
+**Extracción.** Un loader de ficheros y un parser por formato producen `Document`: `id` estable, `text`, y `metadata` con la fuente, la versión del catálogo, el linaje, la sensibilidad y la ubicación.
+
+- Los presupuestos JSON se convierten a **markdown estructurado** (`## Cliente`, `## Total`, `## Fases`, `## Notas`), no a `json.dumps`.
+- Las transcripciones TXT dan un documento por turno si llevan marcas `[hh:mm:ss] Hablante:`, y uno por párrafo si son del formato heredado.
+
+**API de ingesta.** Asíncrona, como en el directo, con los jobs **en memoria**: se pierden al reiniciar y hay como máximo 1000. La persistencia llega en S08.
+
+```bash
+curl -s -X POST localhost:8000/api/v1/ingestion/runs -H 'Content-Type: application/json' \
+  -d '{"source_name": "presupuestos_json"}'                  # 202 {"job_id": "…", "status": "pending"}
+curl -s localhost:8000/api/v1/ingestion/jobs/<job_id>        # {"status": "completed", "documents_count": 6, …}
+```
+
+| Respuesta | Cuándo |
+|---|---|
+| 404 `unknown_source` | La fuente no está en el catálogo |
+| 400 `source_not_included` | La fuente es `review` o `exclude`; devuelve la decisión y su motivo |
+| 503 `catalog_unavailable` | El catálogo no se pudo cargar al arrancar |
+
+Los jobs y los logs nunca guardan texto ni nombres de fichero de los documentos: un fallo se describe con el tipo de error y la posición del fichero (`JSONDecodeError: could not parse file #2 of the source (sorted order)`).
+
+**Limpieza y validación** (`app/ingestion/cleaning/`). Repara nulos disfrazados (`TBD`, `N/A`…), la moneda en minúsculas, las fechas ISO y `dd/mm/aaaa` y los importes, y deduplica con una regla de negocio (por `budget_id` gana el `signed_at` más reciente). Después valida con pandera y reparte las filas en **válidas, cuarentena y descartadas**, con un informe.
+
+Sobre la semilla: 6 ficheros → 5 filas → 4 válidas, 0 en cuarentena y 1 descartada (`BUDGET-2024-0004`, importe negativo). El `dayfirst=True` del directo convierte `12/03/2024` en `NaT` con pandas 3 (infiere el formato de la primera fila), así que aquí se usan dos formatos explícitos.
+
+**Seudonimización de PII** (`app/ingestion/pii/`). Presidio con spaCy en español más dos reconocedores propios (`BUDGET-YYYY-NNNN` y `CLI-NNNN`).
+
+- El mismo valor recibe siempre el mismo seudónimo de Faker.
+- Solo se guarda el HMAC-SHA256 del valor, con sal.
+- `forget` rompe el mapping (RGPD art. 17).
+- Por defecto busca personas, emails, ubicaciones, teléfonos, NIF/NIE, IBAN y los dos identificadores.
+- Una entidad nunca cruza `:` ni un salto de línea, para conservar el formato `Hablante:` de las transcripciones.
+- Falsos positivos conocidos de spaCy: "Buenos días" o "Quería" pueden recibir un nombre falso.
+
+La limpieza y la seudonimización **no están conectadas a la ingesta**, igual que en el directo: se conectarán cuando haya un consumidor de los documentos (embeddings o persistencia). Mientras tanto se usan desde las demos, que no necesitan API keys ni red:
+
+```bash
+uv run python scripts/demo_cleaning_s06.py
+PSEUDONYM_HASH_SALT=mi-sal uv run python scripts/demo_pii_s06.py   # sin la variable usa una sal de demo
+```
+
 ## Tests y calidad
 
 ```bash
@@ -582,6 +649,21 @@ Los tests de `tests/prompts/` comprueban los templates sin llamar al modelo (los
 Los tests no usan API keys reales ni hacen llamadas de red: el proveedor se sustituye por un doble mediante `dependency_overrides` en la API, y en la app Streamlit, que se ejecuta sin navegador con `streamlit.testing.v1.AppTest`, con `httpx.Client` sustituido por un transporte simulado. El proveedor LiteLLM se prueba con un doble del Router y con tests de contrato sobre un `Router` real con `mock_response`; Redis se sustituye por `fakeredis`. Un fixture bloquea cualquier conexión de red y los tests no leen el `.env` local. La CI (`.github/workflows/ci.yml`) ejecuta en cada push y PR: `uv sync --locked`, ruff (lint y formato), pytest y `openspec validate --all --strict`, y en paralelo un job `docker` con `docker build` y `docker compose config`.
 
 ## Desviaciones respecto al enunciado
+
+### S06 directo (ingesta, limpieza y PII; puesta al día en `session-07`)
+
+- **Sin Postgres, SQLAlchemy ni Alembic** (decisión del usuario): los jobs y los mappings de seudónimos viven en memoria, tras las interfaces `JobsRepository` y `MappingStore`, para que S08 solo cambie la implementación.
+- **La imagen Docker no lleva** pandas, pandera, Presidio ni spaCy (grupo `data`): la API no los importa, y un test lo comprueba.
+- **Errores sin contenido:** los jobs y los logs no guardan `str(exc)` ni rutas de ficheros.
+- **Seudonimización más robusta que en el directo:**
+  - resuelve los solapamientos;
+  - usa una lista cerrada de entidades por defecto;
+  - recorta las entidades en `:` y en los saltos de línea;
+  - genera seudónimos reproducibles;
+  - comprueba que el modelo de spaCy está instalado, en lugar de descargarlo;
+  - usa la lista de dominios local de `tldextract`, sin red.
+- **Limpieza:** fechas con dos formatos explícitos, `content_hash` independiente del lote, y las filas sin `budget_id` no se fusionan.
+- **Fuera:** Postgres y pgvector, los parsers XLSX, DOCX y PDF, `unstructured`, `openpyxl`, el notebook y el *preflight*.
 
 ### S06 (stress test del CAG)
 
