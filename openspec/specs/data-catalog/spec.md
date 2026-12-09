@@ -2,7 +2,6 @@
 
 ## Purpose
 Gobernar qué fuentes de datos entran en el sistema mediante un catálogo versionado con reglas de decisión (include / review / exclude), validado al arrancar, con CLIs para inspeccionar los datos, validar el catálogo y decidir entre CAG, híbrido o RAG.
-
 ## Requirements
 ### Requirement: Modelo del catálogo de fuentes
 El sistema SHALL describir las fuentes de datos en un catálogo versionado (`DataCatalog`), validado con Pydantic v2 y que rechaza campos desconocidos. El catálogo tiene:
@@ -32,6 +31,7 @@ Reglas:
 
 - Una fuente con `decision` distinta de `include` MUST tener un `decision_reason` no vacío.
 - Los nombres de fuente MUST ser únicos en el catálogo.
+- `location` MUST ser una ruta relativa: una ruta absoluta, POSIX (`/srv/data`) o Windows (`C:\data`, `\\server\share`), MUST fallar la validación. `..` se admite.
 - El catálogo SHALL ofrecer `included_sources()` (solo las `include`) y `find(name)`, que devuelve `None` si la fuente no existe.
 
 #### Scenario: Catálogo válido
@@ -57,6 +57,11 @@ Reglas:
 #### Scenario: Calidad fuera de rango o campo desconocido
 - **WHEN** una fuente tiene `completeness: 6` o un campo no declarado
 - **THEN** la validación falla
+
+#### Scenario: Ubicación absoluta
+- **GIVEN** una fuente con `location: /srv/data/budgets`
+- **WHEN** se valida el catálogo
+- **THEN** la validación falla indicando que `location` debe ser relativa
 
 ### Requirement: Catálogo del proyecto
 El repositorio SHALL incluir `data/catalog/catalog.yaml`, comentado en español, con las tres fuentes del directo sobre `data/seed/`:
