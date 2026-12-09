@@ -2,10 +2,14 @@
 
 - `analyzer`: `build_analyzer`, Presidio wired to a Spanish spaCy model, without
   implicit network (no model download, no public suffix list download).
-- `recognizers`: `BUDGET_ID` and `CLIENT_CODE` pattern recognizers.
+- `recognizers`: `BUDGET_ID` and `CLIENT_CODE` pattern recognizers (`DOMAIN_ID_ENTITIES`,
+  which win every overlap).
 - `pseudonymizer`: `ConsistentPseudonymizer`, salted HMAC + `MappingStore`, so the same
-  value always gets the same pseudonym and the original is never stored.
-- `mapping_store`: the `MappingStore` protocol and `InMemoryMappingStore` (with `forget`).
+  value always gets the same pseudonym and the original is never stored; leftovers of
+  clipped or overlapped spans are analyzed again, never dropped unseen.
+- `mapping_store`: the `MappingStore` protocol and `InMemoryMappingStore` (with
+  `contains` and `forget`), unique pseudonyms per entity type and
+  `PseudonymPoolExhaustedError`.
 
 Needs the `data` dependency group, which the API image does not install: only tests and
 `scripts/` import this package. It imports nothing from `app` outside itself (no
@@ -17,7 +21,11 @@ from app.ingestion.pii.analyzer import (
     SpacyModelNotInstalledError,
     build_analyzer,
 )
-from app.ingestion.pii.mapping_store import InMemoryMappingStore, MappingStore
+from app.ingestion.pii.mapping_store import (
+    InMemoryMappingStore,
+    MappingStore,
+    PseudonymPoolExhaustedError,
+)
 from app.ingestion.pii.pseudonymizer import (
     DEFAULT_ENTITIES,
     AppliedMapping,
@@ -35,6 +43,7 @@ __all__ = [
     "ConsistentPseudonymizer",
     "InMemoryMappingStore",
     "MappingStore",
+    "PseudonymPoolExhaustedError",
     "PseudonymizationResult",
     "SpacyModelNotInstalledError",
     "build_analyzer",

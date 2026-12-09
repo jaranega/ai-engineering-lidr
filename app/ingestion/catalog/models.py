@@ -12,6 +12,7 @@ request and background thread of the process, and a typo in the YAML must fail l
 import re
 from datetime import datetime
 from enum import StrEnum
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -59,7 +60,11 @@ class Sensitivity(BaseModel):
 
 
 class CatalogSource(BaseModel):
-    """One audited source. `location` is relative to `INGESTION_DATA_ROOT`."""
+    """One audited source. `location` is relative to `INGESTION_DATA_ROOT`.
+
+    An absolute `location` (POSIX or Windows) is rejected: it would not move between
+    machines. `..` is allowed, because the catalog is reviewed code.
+    """
 
     model_config = _CATALOG_CONFIG
 
@@ -94,6 +99,17 @@ class CatalogSource(BaseModel):
             raise ValueError(
                 "source name must be lowercase ASCII snake_case (a-z, 0-9 and _): "
                 "it identifies the source in the ingestion API"
+            )
+        return value
+
+    @field_validator("location")
+    @classmethod
+    def _location_is_relative(cls, value: str) -> str:
+        # `anchor` covers Windows drives (`C:\data`) and UNC shares (`\\server\share`).
+        if PurePosixPath(value).is_absolute() or PureWindowsPath(value).anchor:
+            raise ValueError(
+                "source location must be a path relative to INGESTION_DATA_ROOT, "
+                "not an absolute path"
             )
         return value
 

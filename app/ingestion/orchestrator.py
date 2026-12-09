@@ -11,8 +11,14 @@ Errors never carry content (design D7). The job's `error_message` is built here 
 the orchestrator knows (the phase, the catalog's location and format, and the file
 ordinal), never from `str(exc)`: Pydantic, `json` and friends echo their input, and
 `JSONDecodeError.doc` holds the whole document. Never a file path either: budget file
-names are `BUDGET_ID`s (a catalog `pii_flag`) and `GET /jobs` has no authentication. The
-loader walks files in alphabetical order, so the ordinal is enough to find one locally.
+names are `BUDGET_ID`s (a catalog `pii_flag`) and `GET /jobs` has no authentication.
+
+The run goes through four phases: `setup` (parser lookup) → `list` (the loader lists the
+location without reading) → `load` and `parse`, file by file. Listing first tells a
+missing or unlistable location apart from an unreadable first file. The ordinal counts the
+source's files of its format in the loader's alphabetical order, and the message names the
+format (`json file #2`), so it is enough to find the file locally.
+
 Logs carry `error_type` only, never `exc_info` (it would print the message and, with
 `rich`, the locals).
 """
@@ -34,7 +40,7 @@ from app.ingestion.parsers.registry import ParserRegistry
 logger = structlog.get_logger(__name__)
 
 RejectionReason = Literal["unknown_source", "source_not_included"]
-_Phase = Literal["setup", "load", "parse"]
+_Phase = Literal["setup", "list", "load", "parse"]
 
 
 class IngestionRejected(Exception):
@@ -81,23 +87,23 @@ def check_includable(catalog: DataCatalog, source_name: str) -> CatalogSource:
 
 
 def failure_message(exc: Exception, phase: _Phase, source: CatalogSource, ordinal: int) -> str:
-    """`"<ExceptionType>: <fixed text>"` for a failed job (design D7 table).
+    """`"<ExceptionType>: <fixed text>"` for a failed job (design D7 table, fix change D5).
 
     Only the catalog (repository code) and counters go into the text. `ordinal` is the
-    number of files read so far: during `parse` it is the file that failed, during
-    `load` the next one is the culprit.
+    1-based position, among the listed files of the source's format, of the file being
+    read (`load`) or parsed (`parse`); it is ignored in the other phases.
     """
     error_type = type(exc).__name__
     if phase == "setup" and isinstance(exc, KeyError):
         detail = f"no parser registered for format '{source.format}'"
-    elif phase == "load" and ordinal == 0 and isinstance(exc, FileNotFoundError):
+    elif phase == "list" and isinstance(exc, FileNotFoundError):
         detail = f"source location '{source.location}' not found under the data root"
-    elif phase == "load" and ordinal == 0:
-        detail = f"could not read source location '{source.location}'"
+    elif phase == "list":
+        detail = f"could not list source location '{source.location}'"
     elif phase == "load":
-        detail = f"could not read file #{ordinal + 1} of the source (sorted order)"
+        detail = f"could not read {source.format} file #{ordinal} of the source (sorted order)"
     elif phase == "parse":
-        detail = f"could not parse file #{ordinal} of the source (sorted order)"
+        detail = f"could not parse {source.format} file #{ordinal} of the source (sorted order)"
     else:
         detail = "ingestion failed"
     return f"{error_type}: {detail}"
@@ -132,13 +138,12 @@ def ingest_source(
         context = ParseContext(
             source=source, source_version=catalog.version, ingested_at=datetime.now(UTC)
         )
-        blobs = loader.iter_blobs(source.location, {source.format})
-        while True:
+        phase = "list"
+        relative_paths = loader.list_files(source.location, {source.format})
+        for relative_path in relative_paths:
+            ordinal += 1  # read by `failure_message` if this file fails
             phase = "load"
-            blob = next(blobs, None)
-            if blob is None:
-                break
-            ordinal += 1
+            blob = loader.read(relative_path)
             phase = "parse"
             documents.extend(parser.parse(blob, context))
     except Exception as exc:

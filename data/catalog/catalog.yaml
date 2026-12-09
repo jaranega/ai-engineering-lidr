@@ -1,21 +1,22 @@
-# Catálogo de fuentes del proyecto (puesta al día con el directo de la sesión 06).
+# Project data-source catalog (catch-up with the session 06 live class).
 #
-# Este fichero ES código: lo carga `app.ingestion.catalog.loader.load_catalog`
-# y lo valida contra los modelos Pydantic de `app.ingestion.catalog.models`.
-# Cada fuente tiene una `decision` explícita y, si no es `include`, también
-# un `decision_reason`. Excluir una fuente es disciplina, no desidia.
+# This file IS code: `app.ingestion.catalog.loader.load_catalog` loads it
+# and validates it against the Pydantic models in `app.ingestion.catalog.models`.
+# Every source has an explicit `decision` and, unless it is `include`, also a
+# `decision_reason`. Excluding a source is discipline, not neglect.
 #
-# Para añadir una fuente:
-#   1. Ejecuta `uv run python -m app.ingestion.catalog.inspect data/seed` para
-#      obtener los hechos (ficheros, tamaño, última modificación y formatos).
-#   2. Añade el bloque YAML aquí abajo, con `quality` y `sensitivity` razonadas.
-#      El `name` va en snake_case ASCII (a-z, 0-9 y _): es el identificador de
-#      la fuente en la API de ingesta.
-#   3. Ejecuta `uv run python -m app.ingestion.catalog.loader data/catalog/catalog.yaml`
-#      para validar el cambio antes de hacer commit.
+# To add a source:
+#   1. Run `uv run python -m app.ingestion.catalog.inspect data/seed` to get
+#      the facts (files, size, last modification and formats).
+#   2. Add its YAML block below, with a reasoned `quality` and `sensitivity`.
+#      The `name` is ASCII snake_case (a-z, 0-9 and _): it identifies the
+#      source in the ingestion API. The `location` is a path relative to
+#      `INGESTION_DATA_ROOT` (absolute paths are rejected).
+#   3. Run `uv run python -m app.ingestion.catalog.loader data/catalog/catalog.yaml`
+#      to validate the change before committing.
 #
-# La API lee el catálogo una sola vez, al arrancar: para aplicar un cambio hay
-# que reiniciar el servicio (y, en Docker, reconstruir la imagen).
+# The API reads the catalog once, at startup: to apply a change, restart the
+# service (and, in Docker, rebuild the image).
 
 version: "1.0.0"
 description: >
@@ -37,7 +38,7 @@ sources:
     refresh_observed: "Carga inicial; aún no hay segunda iteración medida."
     quality:
       completeness: 4
-      consistency: 3   # heterogeneidad de moneda EUR/eur, fechas mixtas
+      consistency: 3   # mixed currency casing EUR/eur, mixed date formats
       actuality: 5
       reliability: 4
     sensitivity:
@@ -61,8 +62,8 @@ sources:
     refresh_declared: "Por reunión, agregadas semanalmente."
     refresh_observed: "Mezcla: 2 ficheros 2025 con tags, 1 fichero 2023 sin tags."
     quality:
-      completeness: 3   # transcripciones humanas, gaps esperados
-      consistency: 2    # dos formatos en convivencia
+      completeness: 3   # human transcripts, gaps expected
+      consistency: 2    # two formats coexist
       actuality: 4
       reliability: 3
     sensitivity:
@@ -90,7 +91,7 @@ sources:
     quality:
       completeness: 4
       consistency: 5
-      actuality: 1     # ← el punto que rompe
+      actuality: 1     # ← the deal-breaker
       reliability: 4
     sensitivity:
       has_pii: false
