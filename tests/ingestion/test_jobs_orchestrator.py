@@ -1,5 +1,7 @@
 """document-ingestion: jobs in memory and the ingestion orchestrator."""
 
+import os
+import sys
 import threading
 from uuid import uuid4
 
@@ -13,6 +15,7 @@ from app.ingestion.orchestrator import (
     IngestionRejected,
     SourceNotIncludedError,
     UnknownSourceError,
+    failure_message,
     ingest_source,
 )
 from app.ingestion.parsers import default_registry
@@ -197,7 +200,7 @@ def test_corrupt_json_fails_the_job_without_content_or_file_names(tmp_path):
     failed = repo.get(job.job_id)
     assert failed.status == "failed" and failed.finished_at is not None
     assert failed.error_message == (
-        "JSONDecodeError: could not parse file #2 of the source (sorted order)"
+        "JSONDecodeError: could not parse json file #2 of the source (sorted order)"
     )
     for forbidden in (SECRET, "nombre_secreto", "b_nombre", str(data)):
         assert forbidden not in failed.error_message
@@ -240,7 +243,86 @@ def test_invalid_budget_shape_fails_with_value_error_and_no_content(tmp_path):
     with pytest.raises(ValueError):
         run(catalog, "fuente_demo", repo, job.job_id, root=data)
     message = repo.get(job.job_id).error_message
-    assert message == "ValueError: could not parse file #1 of the source (sorted order)"
+    assert message == "ValueError: could not parse json file #1 of the source (sorted order)"
+
+
+def _skip_if_permissions_are_not_enforced() -> None:
+    if sys.platform == "win32" or os.geteuid() == 0:
+        pytest.skip("file permissions are not enforced (Windows or root)")
+
+
+@pytest.fixture
+def restore_permissions():
+    """Paths registered here get their permissions back so `tmp_path` can be cleaned up."""
+    paths = []
+    yield paths.append
+    for path in paths:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+def test_unreadable_first_file_fails_as_a_read_error_not_a_location_error(
+    tmp_path, restore_permissions
+):
+    """Requirement: Orquestación / Scenario: Primer fichero ilegible."""
+    _skip_if_permissions_are_not_enforced()
+    data = tmp_path / "data"
+    first = write_json(data / "demo" / "a.json", {"budget_id": "BUDGET-2024-0001"})
+    first.chmod(0o000)
+    restore_permissions(first)
+    catalog = single_source_catalog(tmp_path)
+    repo = InMemoryJobsRepository()
+    job = repo.create("fuente_demo")
+    with pytest.raises(PermissionError):
+        run(catalog, "fuente_demo", repo, job.job_id, root=data)
+    failed = repo.get(job.job_id)
+    assert failed.status == "failed"
+    assert failed.error_message == (
+        "PermissionError: could not read json file #1 of the source (sorted order)"
+    )
+
+
+def test_ordinal_counts_only_files_of_the_sources_format(tmp_path):
+    """Requirement: Orquestación / Scenario: Ordinal por formato."""
+    data = tmp_path / "data"
+    (data / "demo").mkdir(parents=True)
+    (data / "demo" / "a.md").write_text("# no es json", encoding="utf-8")
+    write_json(data / "demo" / "b.json", {"budget_id": "BUDGET-2024-0001"})
+    (data / "demo" / "c.json").write_text("{roto", encoding="utf-8")
+    catalog = single_source_catalog(tmp_path)
+    repo = InMemoryJobsRepository()
+    job = repo.create("fuente_demo")
+    with pytest.raises(Exception):  # noqa: B017
+        run(catalog, "fuente_demo", repo, job.job_id, root=data)
+    assert repo.get(job.job_id).error_message == (
+        "JSONDecodeError: could not parse json file #2 of the source (sorted order)"
+    )
+
+
+def test_unlistable_folder_fails_as_a_list_error_not_as_an_empty_source(
+    tmp_path, restore_permissions
+):
+    """Requirement: Orquestación / Scenario: Carpeta sin permisos (otro fallo al listar)."""
+    _skip_if_permissions_are_not_enforced()
+    data = tmp_path / "data"
+    write_json(data / "demo" / "a.json", {"budget_id": "BUDGET-2024-0001"})
+    (data / "demo").chmod(0o000)
+    restore_permissions(data / "demo")
+    catalog = single_source_catalog(tmp_path)
+    repo = InMemoryJobsRepository()
+    job = repo.create("fuente_demo")
+    with pytest.raises(PermissionError):
+        run(catalog, "fuente_demo", repo, job.job_id, root=data)
+    failed = repo.get(job.job_id)
+    assert (failed.status, failed.documents_count) == ("failed", 0)
+    assert failed.error_message == "PermissionError: could not list source location 'demo'"
+
+
+def test_failure_message_for_an_unexpected_phase_error_is_generic():
+    """Requirement: Orquestación (tabla de mensajes: «Cualquier otro»)."""
+    source = load_catalog(CATALOG_FILE).find("presupuestos_json")
+    assert (
+        failure_message(RuntimeError("x"), "setup", source, 0) == "RuntimeError: ingestion failed"
+    )
 
 
 # --- IngestionService.run ---

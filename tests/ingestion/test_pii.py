@@ -12,9 +12,13 @@ from app.ingestion.pii import (
     ConsistentPseudonymizer,
     InMemoryMappingStore,
     MappingStore,
+    PseudonymPoolExhaustedError,
     SpacyModelNotInstalledError,
     build_analyzer,
 )
+from app.ingestion.pii import pseudonymizer as pseudonymizer_module
+from app.ingestion.pii.mapping_store import MAX_PSEUDONYM_ATTEMPTS
+from app.ingestion.pii.recognizers import DOMAIN_ID_ENTITIES
 from tests.ingestion.support import BETANORTE, load_script
 
 SALT = "unit-test-salt"
@@ -50,6 +54,56 @@ def pseudonymizer(analyzer, store=None, salt=SALT):
         mapping_store=store if store is not None else InMemoryMappingStore(),
         salt=salt,
     )
+
+
+class RegionAnalyzer:
+    """Answers depend on the analyzed region: `rules` maps its exact text to its spans.
+
+    Each span is `(entity_type, substring[, score])`, located in the region text. A region
+    without a rule finds nothing, so a re-analysis is only seen if the code really asks.
+    """
+
+    def __init__(self, rules: dict[str, list[tuple]]):
+        self._rules = rules
+        self.calls: list[dict] = []
+
+    def analyze(self, *, text, language, entities=None):
+        self.calls.append({"text": text, "language": language, "entities": entities})
+        found = []
+        for entity, needle, *score in self._rules.get(text, []):
+            index = text.index(needle)
+            found.append(
+                RecognizerResult(entity, index, index + len(needle), score[0] if score else 0.85)
+            )
+        return [r for r in found if entities is None or r.entity_type in entities]
+
+    @property
+    def texts(self) -> list[str]:
+        return [call["text"] for call in self.calls]
+
+
+class ColonAnalyzer:
+    """Returns the whole region as `PERSON` whenever it contains a colon."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def analyze(self, *, text, language, entities=None):
+        self.calls.append(text)
+        return [RecognizerResult("PERSON", 0, len(text), 0.9)] if ":" in text else []
+
+
+class ScriptedGenerator:
+    """A pseudonym generator that replays `candidates` and then repeats the last one."""
+
+    def __init__(self, *candidates: str):
+        self._candidates = list(candidates)
+        self.calls = 0
+
+    def __call__(self) -> str:
+        index = min(self.calls, len(self._candidates) - 1)
+        self.calls += 1
+        return self._candidates[index]
 
 
 # --- Recognizers ---
@@ -113,6 +167,59 @@ def test_forget_returns_true_then_false_and_recreates():
     calls = []
     assert store.lookup_or_create("PERSON", "h", lambda: calls.append(1) or "nuevo") == "nuevo"
     assert calls == [1]
+
+
+def test_store_skips_a_pseudonym_already_in_use():
+    """Requirement: Almacén / Scenario: Seudónimo en uso."""
+    store = InMemoryMappingStore()
+    assert store.lookup_or_create("CLIENT_CODE", "h1", lambda: "CLI-0001") == "CLI-0001"
+    generator = ScriptedGenerator("CLI-0001", "CLI-0002")
+    assert store.lookup_or_create("CLIENT_CODE", "h2", generator) == "CLI-0002"
+    assert generator.calls == 2
+
+
+def test_store_uniqueness_is_per_entity_type():
+    """Requirement: Almacén (un seudónimo en uso lo es «para ese `entity_type`»)."""
+    store = InMemoryMappingStore()
+    store.lookup_or_create("PERSON", "h1", lambda: "Ana Ruiz")
+    generator = ScriptedGenerator("Ana Ruiz")
+    assert store.lookup_or_create("LOCATION", "h2", generator) == "Ana Ruiz"
+    assert generator.calls == 1
+
+
+def test_store_never_reassigns_a_forgotten_pseudonym():
+    """Requirement: Almacén / Scenario: Seudónimo olvidado."""
+    store = InMemoryMappingStore()
+    store.lookup_or_create("PERSON", "h1", lambda: "Ana Ruiz")
+    assert store.forget("PERSON", "h1") is True
+    assert store.lookup_or_create("PERSON", "h2", ScriptedGenerator("Ana Ruiz", "Eva Sanz")) == (
+        "Eva Sanz"
+    )
+
+
+def test_store_contains_reflects_the_mapping_and_forget():
+    """Requirement: Almacén / Scenario: Comprobar un mapping."""
+    store = InMemoryMappingStore()
+    assert store.contains("PERSON", "h") is False
+    store.lookup_or_create("PERSON", "h", lambda: "Ana")
+    assert store.contains("PERSON", "h") is True
+    assert store.contains("LOCATION", "h") is False
+    store.forget("PERSON", "h")
+    assert store.contains("PERSON", "h") is False
+
+
+def test_store_pool_exhausted_after_100_calls_naming_only_the_type():
+    """Requirement: Almacén (máximo de 100 llamadas; el mensaje solo nombra el tipo)."""
+    store = InMemoryMappingStore()
+    store.lookup_or_create("PERSON", "h1", lambda: "Ana Ruiz")
+    generator = ScriptedGenerator("Ana Ruiz")
+    with pytest.raises(PseudonymPoolExhaustedError) as info:
+        store.lookup_or_create("PERSON", "h2", generator)
+    assert MAX_PSEUDONYM_ATTEMPTS == 100 and generator.calls == 100
+    assert (info.value.entity_type, info.value.attempts) == ("PERSON", 100)
+    assert "PERSON" in str(info.value) and "Ana Ruiz" not in str(info.value)
+    assert "h2" not in str(info.value)
+    assert not store.contains("PERSON", "h2")
 
 
 # --- Pseudonymizer with a fake analyzer ---
@@ -189,26 +296,98 @@ def test_overlap_same_length_prefers_the_higher_score():
     assert [m.entity_type for m in result.applied] == ["LOCATION"]
 
 
-def test_partial_overlap_keeps_the_longest_and_never_mixes_fragments():
-    """Requirement: Seudonimización (solapamientos: el texto nunca mezcla fragmentos)."""
+def test_partial_overlap_leftover_of_the_loser_is_analyzed_again():
+    """Requirement: Seudonimización / Scenario: Resto de un solape parcial."""
     text = "Hola Ana Gil Pardo adiós"
-    analyzer = FakeAnalyzer(("PERSON", "Ana Gil Pardo"), ("PERSON", "Gil Pardo adiós"))
+    analyzer = RegionAnalyzer(
+        {
+            text: [("PERSON", "Ana Gil Pardo"), ("PERSON", "Gil Pardo adiós")],
+            "Ana": [("PERSON", "Ana")],
+        }
+    )
     result = pseudonymizer(analyzer).pseudonymize(text)
-    assert len(result.applied) == 1
-    # "Gil Pardo adiós" is longer (15 vs 13): only it is replaced, "Ana" stays untouched.
-    assert result.pseudonymized_text.startswith("Hola Ana ")
-    assert "Pardo" not in result.pseudonymized_text
+    # "Gil Pardo adiós" (15) beats "Ana Gil Pardo" (13); the rest of the loser, "Ana", is
+    # looked at again and replaced instead of leaking.
+    assert [text[m.start : m.end] for m in result.applied] == ["Ana", "Gil Pardo adiós"]
+    assert analyzer.texts == [text, "Ana"]
+    out = result.pseudonymized_text
+    assert out.startswith("Hola ")
+    assert out == f"Hola {result.applied[0].pseudonym} {result.applied[1].pseudonym}"
 
 
-def test_speaker_glued_to_the_text_is_clipped_at_the_colon():
+def test_speaker_glued_to_the_text_is_clipped_and_the_leftover_analyzed_again():
     """Requirement: Seudonimización / Scenario: Hablante pegado al texto."""
     line = "[09:15:40] Diego Marín: Hola Laura"
-    result = pseudonymizer(FakeAnalyzer(("PERSON", "Diego Marín: Hola Laura"))).pseudonymize(line)
-    assert len(result.applied) == 1
-    mapping = result.applied[0]
-    assert line[mapping.start : mapping.end] == "Diego Marín"
-    assert re.fullmatch(r"\[09:15:40\] .+: Hola Laura", result.pseudonymized_text)
-    assert "Diego" not in result.pseudonymized_text
+    analyzer = RegionAnalyzer(
+        {
+            line: [("PERSON", "Diego Marín: Hola Laura")],
+            "Hola Laura": [("PERSON", "Laura")],
+        }
+    )
+    result = pseudonymizer(analyzer).pseudonymize(line)
+    assert [line[m.start : m.end] for m in result.applied] == ["Diego Marín", "Laura"]
+    assert analyzer.texts == [line, "Hola Laura"]
+    diego, laura = (m.pseudonym for m in result.applied)
+    assert result.pseudonymized_text == f"[09:15:40] {diego}: Hola {laura}"
+    assert "Diego" not in result.pseudonymized_text and "Marín" not in result.pseudonymized_text
+    assert not result.pseudonymized_text.endswith("Hola Laura")
+
+
+def test_identical_leftovers_of_several_detections_are_merged_and_analyzed_once():
+    """Requirement: Seudonimización (restos que se solapan se unen y se analizan una vez)."""
+    text = "x: aa bb cc"
+    analyzer = RegionAnalyzer(
+        {
+            text: [("PERSON", "x: aa bb"), ("PERSON", "x: aa bb cc")],
+            "aa bb cc": [("PERSON", "aa bb cc")],
+        }
+    )
+    result = pseudonymizer(analyzer).pseudonymize(text)
+    assert analyzer.texts == [text, "aa bb cc"]
+    assert [text[m.start : m.end] for m in result.applied] == ["x", "aa bb cc"]
+
+
+def test_domain_identifier_beats_a_longer_overlapping_span():
+    """Requirement: Seudonimización / Scenario: El identificador del dominio gana a un tramo más largo."""  # noqa: E501
+    text = "El presupuesto BUDGET-2024-0002 está firmado"
+    analyzer = FakeAnalyzer(
+        ("LOCATION", "presupuesto BUDGET-2024-0002", 0.99), ("BUDGET_ID", "BUDGET-2024-0002", 0.5)
+    )
+    result = pseudonymizer(analyzer).pseudonymize(text)
+    assert "BUDGET_ID" in DOMAIN_ID_ENTITIES and "CLIENT_CODE" in DOMAIN_ID_ENTITIES
+    assert [(m.entity_type, text[m.start : m.end]) for m in result.applied] == [
+        ("BUDGET_ID", "BUDGET-2024-0002")
+    ]
+    assert re.fullmatch(r"BUDGET-20\d\d-\d{4}", result.applied[0].pseudonym)
+    assert result.pseudonymized_text == f"El presupuesto {result.applied[0].pseudonym} está firmado"
+    assert analyzer.calls[1]["text"] == "presupuesto"  # the loser's rest was looked at again
+
+
+def test_reanalysis_fails_closed_after_max_depth():
+    """Requirement: Seudonimización (más de 4 niveles de re-análisis: se sustituye entero)."""
+    text = "a:b:c:d:e:f:g:h"
+    analyzer = ColonAnalyzer()
+    result = pseudonymizer(analyzer).pseudonymize(text)
+    assert pseudonymizer_module.MAX_REANALYSIS_DEPTH == 4
+    assert len(analyzer.calls) == 5  # depths 0..4, then no more
+    assert analyzer.calls[-1] == "e:f:g:h"
+    last = result.applied[-1]
+    assert (text[last.start : last.end], last.entity_type) == ("f:g:h", "PERSON")
+    assert [text[m.start : m.end] for m in result.applied] == ["a", "b", "c", "d", "e", "f:g:h"]
+    assert result.pseudonymized_text.count(":") == 5  # separators survive, "f:g:h" is gone
+    for leaked in ("f:g:h", "g:h"):
+        assert leaked not in result.pseudonymized_text
+
+
+def test_max_depth_is_read_at_call_time(monkeypatch):
+    """Requirement: Seudonimización (límite de re-análisis; relleno completo del resto)."""
+    monkeypatch.setattr(pseudonymizer_module, "MAX_REANALYSIS_DEPTH", 0)
+    line = "Diego Marín: Hola Laura"
+    analyzer = RegionAnalyzer({line: [("PERSON", line)]})
+    result = pseudonymizer(analyzer).pseudonymize(line)
+    assert analyzer.texts == [line]  # no re-analysis
+    assert [line[m.start : m.end] for m in result.applied] == ["Diego Marín", "Hola Laura"]
+    assert "Laura" not in result.pseudonymized_text
 
 
 def test_entity_never_crosses_a_line_break():
@@ -279,6 +458,84 @@ def test_reproducibility_with_empty_stores():
     b = pseudonymizer(FakeAnalyzer(*spec)).pseudonymize(text)
     assert a.pseudonymized_text == b.pseudonymized_text
     assert [m.pseudonym for m in a.applied] == [m.pseudonym for m in b.applied]
+
+
+def test_same_faker_seed_reproduces_pseudonyms_and_another_seed_changes_them():
+    """Requirement: Seudonimización (Reproducibilidad con `faker_seed`)."""
+    text = "Ana Gil vive en Bilbao con Luis Pardo y Eva Sanz"
+    spec = (("PERSON", "Ana Gil"), ("LOCATION", "Bilbao"), ("PERSON", "Luis Pardo"),
+            ("PERSON", "Eva Sanz"))  # fmt: skip
+
+    def run(seed):
+        ps = ConsistentPseudonymizer(
+            analyzer=FakeAnalyzer(*spec),
+            mapping_store=InMemoryMappingStore(),
+            salt=SALT,
+            faker_seed=seed,
+        )
+        return ps.pseudonymize(text).pseudonymized_text
+
+    assert run(7) == run(7)
+    assert run(7) != run(8)
+
+
+def test_unseeded_faker_is_accepted():
+    """Requirement: Seudonimización (`faker_seed=None` deja el RNG sin sembrar)."""
+    ps = ConsistentPseudonymizer(
+        analyzer=FakeAnalyzer(("PERSON", "Ana Gil")),
+        mapping_store=InMemoryMappingStore(),
+        salt=SALT,
+        faker_seed=None,
+    )
+    result = ps.pseudonymize("Hola Ana Gil")
+    assert "Ana Gil" not in result.pseudonymized_text and len(result.applied) == 1
+
+
+def test_candidate_equal_to_a_known_original_is_discarded():
+    """Requirement: Seudonimización / Scenario: Seudónimo que coincide con un original."""
+    store = InMemoryMappingStore()
+    ps = pseudonymizer(
+        FakeAnalyzer(("CLIENT_CODE", "CLI-0078"), ("CLIENT_CODE", "CLI-0042")), store
+    )
+    ps._generators["CLIENT_CODE"] = ScriptedGenerator("CLI-0001")
+    ps.pseudonymize("CLI-0078")
+    generator = ScriptedGenerator("CLI-0078", "CLI-0099")
+    ps._generators["CLIENT_CODE"] = generator
+    result = ps.pseudonymize("CLI-0042")
+    assert result.applied[0].pseudonym == "CLI-0099"
+    assert result.pseudonymized_text == "CLI-0099" and generator.calls == 2
+
+
+def test_candidate_equal_to_the_current_original_is_discarded():
+    """Requirement: Seudonimización (el candidato no puede ser el propio original)."""
+    ps = pseudonymizer(FakeAnalyzer(("CLIENT_CODE", "CLI-0042")))
+    ps._generators["CLIENT_CODE"] = ScriptedGenerator("CLI-0042", "CLI-0050")
+    assert ps.pseudonymize("CLI-0042").applied[0].pseudonym == "CLI-0050"
+
+
+def test_pool_exhausted_when_the_generator_only_returns_assigned_pseudonyms():
+    """Requirement: Seudonimización / Scenario: Pool agotado."""
+    ps = pseudonymizer(FakeAnalyzer(("CLIENT_CODE", "CLI-0042"), ("CLIENT_CODE", "CLI-0043")))
+    generator = ScriptedGenerator("CLI-0001")
+    ps._generators["CLIENT_CODE"] = generator
+    ps.pseudonymize("CLI-0042")
+    with pytest.raises(PseudonymPoolExhaustedError) as info:
+        ps.pseudonymize("CLI-0043")
+    assert generator.calls == 1 + MAX_PSEUDONYM_ATTEMPTS
+    assert "CLI-0043" not in str(info.value) and "CLIENT_CODE" in str(info.value)
+
+
+def test_pool_exhausted_when_the_generator_only_returns_known_originals():
+    """Requirement: Seudonimización (candidatos que son un original: máximo de 100 intentos)."""
+    ps = pseudonymizer(FakeAnalyzer(("CLIENT_CODE", "CLI-0042"), ("CLIENT_CODE", "CLI-0043")))
+    ps._generators["CLIENT_CODE"] = ScriptedGenerator("CLI-0001")
+    ps.pseudonymize("CLI-0042")
+    generator = ScriptedGenerator("CLI-0042")  # a stored original, always
+    ps._generators["CLIENT_CODE"] = generator
+    with pytest.raises(PseudonymPoolExhaustedError) as info:
+        ps.pseudonymize("CLI-0043")
+    assert generator.calls == MAX_PSEUDONYM_ATTEMPTS
+    assert "CLI-0043" not in str(info.value) and "CLI-0042" not in str(info.value)
 
 
 def test_no_entities_returns_the_same_text_and_no_mappings():

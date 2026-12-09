@@ -1,7 +1,10 @@
 """document-ingestion: Document, FileSystemLoader, parsers and registry."""
 
 import json
+import os
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -126,6 +129,59 @@ def test_loader_missing_location_raises_with_the_location(tmp_path):
     """Requirement: Loader de ficheros / Scenario: Ubicación inexistente."""
     with pytest.raises(FileNotFoundError, match="no_existe"):
         list(FileSystemLoader(tmp_path).iter_blobs("no_existe", {"json"}))
+
+
+def test_list_files_lists_before_reading(tmp_path, monkeypatch):
+    """Requirement: Loader de ficheros / Scenario: Listado antes de leer."""
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "a.json").write_text("{}")
+    (tmp_path / "d" / "b.json").write_text("{}")
+    (tmp_path / "d" / "c.txt").write_text("x")
+    original_read_bytes = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "a.json":
+            raise PermissionError("unreadable")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    loader = FileSystemLoader(tmp_path)
+    assert loader.list_files("d", {"json"}) == ["d/a.json", "d/b.json"]  # reads nothing
+    with pytest.raises(PermissionError):
+        loader.read("d/a.json")
+    assert loader.read("d/b.json").bytes_ == b"{}"
+
+
+def test_list_files_missing_location_raises_with_the_location(tmp_path):
+    """Requirement: Loader de ficheros / Scenario: Ubicación inexistente (en `list_files`)."""
+    with pytest.raises(FileNotFoundError, match="no_existe"):
+        FileSystemLoader(tmp_path).list_files("no_existe", {"json"})
+
+
+def test_list_files_raises_the_error_of_an_unlistable_folder(tmp_path):
+    """Requirement: Loader de ficheros (una carpeta que no se puede listar lanza su error)."""
+    if sys.platform == "win32" or os.geteuid() == 0:
+        pytest.skip("file permissions are not enforced (Windows or root)")
+    folder = tmp_path / "d"
+    folder.mkdir()
+    (folder / "a.json").write_text("{}")
+    folder.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            FileSystemLoader(tmp_path).list_files("d", {"json"})
+    finally:
+        folder.chmod(0o755)
+
+
+def test_iter_blobs_yields_what_list_files_lists_in_the_same_order(tmp_path):
+    """Requirement: Loader de ficheros (`iter_blobs` lista y después lee, en el mismo orden)."""
+    (tmp_path / "d" / "sub").mkdir(parents=True)
+    for name in ("z.json", "a.json", "sub/b.json"):
+        (tmp_path / "d" / name).write_text("{}")
+    loader = FileSystemLoader(tmp_path)
+    assert [b.relative_path for b in loader.iter_blobs("d", {"json"})] == loader.list_files(
+        "d", {"json"}
+    )
 
 
 def test_loader_on_the_seed_budgets():

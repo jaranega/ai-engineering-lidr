@@ -73,6 +73,24 @@ def test_non_snake_case_name_fails(name):
         DataCatalog.model_validate(catalog_dict(source_dict(name=name)))
 
 
+@pytest.mark.parametrize(
+    "location",
+    ["/srv/data/budgets", "C:\\data", "\\\\server\\share", "C:data", "/"],
+    ids=["posix", "windows_drive", "unc", "drive_relative", "root"],
+)
+def test_absolute_location_fails_saying_it_must_be_relative(location):
+    """Requirement: Modelo del catálogo / Scenario: Ubicación absoluta."""
+    with pytest.raises(ValidationError, match="relative"):
+        DataCatalog.model_validate(catalog_dict(source_dict(location=location)))
+
+
+@pytest.mark.parametrize("location", ["budgets", "a/b.json", "../x", "solo.xlsx"])
+def test_relative_location_is_accepted_including_parent_references(location):
+    """Requirement: Modelo del catálogo (`location` relativa; `..` se admite)."""
+    catalog = DataCatalog.model_validate(catalog_dict(source_dict(location=location)))
+    assert catalog.sources[0].location == location
+
+
 def test_quality_out_of_range_fails():
     """Requirement: Modelo del catálogo / Scenario: Calidad fuera de rango."""
     quality = {"completeness": 6, "consistency": 3, "actuality": 3, "reliability": 3}
