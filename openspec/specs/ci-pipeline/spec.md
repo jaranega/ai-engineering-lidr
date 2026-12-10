@@ -183,3 +183,81 @@ CI MUST NOT ejecutar el runner del stress test.
 - **WHEN** se ejecuta `uv run pytest` sin API keys
 - **THEN** pasan los tests del stress test sin llamadas externas
 
+### Requirement: Estructura y cobertura de la ingesta
+El test de estructura SHALL exigir:
+
+- `app/ingestion/__init__.py`, `app/ingestion/{architecture,orchestrator,jobs,service}.py`;
+- `app/ingestion/catalog/{__init__,models,loader,inspect}.py`;
+- `app/ingestion/documents/{__init__,models}.py`;
+- `app/ingestion/loaders/{__init__,filesystem}.py`;
+- `app/ingestion/parsers/{__init__,protocol,registry,budget_json,transcript_txt}.py`;
+- `app/ingestion/cleaning/{__init__,budget_records,schemas,policy}.py`;
+- `app/ingestion/pii/{__init__,analyzer,recognizers,pseudonymizer,mapping_store}.py`;
+- `app/routers/ingestion.py`, `data/catalog/catalog.yaml` y `scripts/demo_{cleaning,pii}_s06.py`.
+
+El test MUST comprobar también:
+- que ningún módulo de `app/ingestion` importa `app.services`, `app.prompts`, LiteLLM, Instructor, `openai` ni `anthropic`;
+- que los módulos que carga la API (`app/main.py`, `app/routers/`, `app/schemas.py`, `app/ingestion/{__init__,orchestrator,jobs,service,architecture}.py` y los subpaquetes `catalog`, `documents`, `loaders` y `parsers`) no importan `app.ingestion.cleaning`, `app.ingestion.pii`, `pandas`, `pandera`, `presidio_analyzer`, `spacy` ni `faker`, porque la imagen Docker no los instala;
+- que importar `app.main` en un proceso limpio no carga esos paquetes.
+
+La suite MUST cubrir:
+- el catálogo (modelo, reglas, carga, CLIs y arranque con catálogo válido y roto);
+- la decisión de arquitectura;
+- el loader;
+- los parsers JSON y TXT sobre los datos semilla;
+- el registro y el orquestador;
+- los jobs en memoria (ciclo de vida, tope y concurrencia);
+- la API de ingesta (202, 404, 400, 422, 503 y job fallido);
+- los eventos sin contenido;
+- la limpieza y la política sobre la semilla y sobre casos sintéticos;
+- los reconocedores, la seudonimización (consistencia, sal, solapamientos, reproducibilidad y olvido) y el analizador con el modelo spaCy real, cargado una vez por sesión de tests.
+
+Todo ello MUST ejecutarse sin API keys reales y sin red. Si una librería del grupo `data` intenta acceder a la red (por ejemplo, la lista de sufijos de dominio de `tldextract`), los tests MUST impedirlo y usar su copia local.
+
+#### Scenario: Falta un módulo de la ingesta
+- **WHEN** se elimina `app/ingestion/parsers/budget_json.py`
+- **THEN** el test de estructura falla indicando el fichero ausente
+
+#### Scenario: La API importa una dependencia pesada
+- **WHEN** `app/routers/ingestion.py` importa `app.ingestion.pii`
+- **THEN** el test de estructura falla
+
+#### Scenario: Suite de la ingesta sin red
+- **WHEN** se ejecuta `uv run pytest` sin API keys ni conexión a internet
+- **THEN** pasan los tests de la ingesta, la limpieza y la seudonimización
+
+### Requirement: Estructura y cobertura del pipeline de embeddings
+El test de estructura SHALL exigir:
+
+- `app/embedding_pipeline/{__init__,schemas,chunker,embedder,similarity,service,compare}.py` y `app/embedding_pipeline/SANITY_CHECK.md`;
+- `app/routers/embeddings.py`, `scripts/compare.py` y `data/budgets_sample.json`.
+
+El test MUST comprobar también:
+- que, de `app/embedding_pipeline/`, solo `embedder.py` importa `openai`, y que ningún módulo del paquete importa `litellm`, `instructor`, `anthropic`, `app.services`, `app.ingestion`, `numpy` ni `scikit-learn` (`sklearn`);
+- que `app/routers/embeddings.py` no importa `openai`;
+- que ningún módulo que carga la API importa `numpy` ni `sklearn`.
+
+La suite MUST cubrir:
+- los modelos (sample válido, sector, complejidad, identificadores con patrón, repetidos y campos desconocidos);
+- el chunker (un chunk por componente, cabecera, metadatos, recuento de tokens y presupuesto sin componentes);
+- el embedder con un cliente de OpenAI simulado (lotes, orden, reintentos con esperas simuladas, reintentos agotados, error sin reintento y lista vacía);
+- la similitud coseno;
+- el endpoint (200, 422, `chunk_too_long`, 503 y 500);
+- la CLI;
+- los eventos sin textos, vectores, key ni mensajes del SDK.
+
+Todo ello MUST ejecutarse sin API keys reales y sin red. El tokenizador `cl100k_base` de tiktoken MUST cargarse desde una copia local, nunca descargarse.
+
+#### Scenario: Falta un módulo del pipeline
+- **WHEN** se elimina `app/embedding_pipeline/chunker.py`
+- **THEN** el test de estructura falla indicando el fichero ausente
+
+#### Scenario: SDK fuera del embedder
+- **WHEN** `app/embedding_pipeline/service.py` o `app/routers/embeddings.py` importa `openai`
+- **THEN** el test de estructura falla
+
+#### Scenario: Tokenizador sin red
+- **GIVEN** los sockets bloqueados por la suite
+- **WHEN** se cuenta los tokens de un chunk en un proceso donde aún no se ha cargado el tokenizador
+- **THEN** el recuento funciona sin intentar ninguna conexión
+

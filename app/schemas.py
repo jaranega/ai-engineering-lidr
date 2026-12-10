@@ -1,8 +1,10 @@
 """HTTP contract schemas."""
 
+from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.attachments import AttachmentErrorReason
 from app.domain import (
@@ -12,6 +14,7 @@ from app.domain import (
     ProjectType,
     ReferenceProject,
 )
+from app.ingestion.jobs import JobStatus
 from app.services.llm_service import (
     MAX_MODEL_NAME_CHARS,
     MAX_OUTPUT_TOKENS,
@@ -285,3 +288,27 @@ class AttachmentErrorDetail(BaseModel):
 
 class AttachmentErrorResponse(BaseModel):
     detail: AttachmentErrorDetail
+
+
+class IngestionRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_name: str = Field(
+        min_length=1, max_length=128, description="Name of a catalog source to ingest."
+    )
+
+
+class IngestionRunResponse(BaseModel):
+    job_id: UUID
+    source_name: str
+    status: JobStatus
+
+
+class IngestionJobView(BaseModel):
+    job_id: UUID
+    source_name: str
+    status: JobStatus
+    documents_count: int
+    error_message: str | None
+    started_at: datetime
+    finished_at: datetime | None

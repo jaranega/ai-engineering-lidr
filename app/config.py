@@ -4,6 +4,7 @@ import logging
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal, Self
 
 import litellm
@@ -92,6 +93,8 @@ class Settings(BaseSettings):
     max_anchored_turns: int = Field(default=3, ge=0, le=10)
     critic_model: str | None = None  # unset/blank: primary model with fallback
     boss_max_iterations: int = Field(default=3, ge=1, le=5)
+    catalog_path: Path = Path("data/catalog/catalog.yaml")
+    ingestion_data_root: Path = Path("data/seed")
     app_env: str = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "DEBUG"
 

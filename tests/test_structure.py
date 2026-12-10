@@ -66,6 +66,37 @@ REQUIRED_FILES = [
     "app/prompts/anchor_classifier/v1/system.j2",
     "app/prompts/anchor_classifier/v1/user.j2",
     "app/routers/sessions.py",
+    "app/ingestion/__init__.py",
+    "app/ingestion/architecture.py",
+    "app/ingestion/orchestrator.py",
+    "app/ingestion/jobs.py",
+    "app/ingestion/service.py",
+    "app/ingestion/catalog/__init__.py",
+    "app/ingestion/catalog/models.py",
+    "app/ingestion/catalog/loader.py",
+    "app/ingestion/catalog/inspect.py",
+    "app/ingestion/documents/__init__.py",
+    "app/ingestion/documents/models.py",
+    "app/ingestion/loaders/__init__.py",
+    "app/ingestion/loaders/filesystem.py",
+    "app/ingestion/parsers/__init__.py",
+    "app/ingestion/parsers/protocol.py",
+    "app/ingestion/parsers/registry.py",
+    "app/ingestion/parsers/budget_json.py",
+    "app/ingestion/parsers/transcript_txt.py",
+    "app/ingestion/cleaning/__init__.py",
+    "app/ingestion/cleaning/budget_records.py",
+    "app/ingestion/cleaning/schemas.py",
+    "app/ingestion/cleaning/policy.py",
+    "app/ingestion/pii/__init__.py",
+    "app/ingestion/pii/analyzer.py",
+    "app/ingestion/pii/recognizers.py",
+    "app/ingestion/pii/pseudonymizer.py",
+    "app/ingestion/pii/mapping_store.py",
+    "app/routers/ingestion.py",
+    "data/catalog/catalog.yaml",
+    "scripts/demo_cleaning_s06.py",
+    "scripts/demo_pii_s06.py",
     "app/services/session_service.py",
     "app/services/memory.py",
     "app/sessions/__init__.py",
@@ -96,6 +127,17 @@ REQUIRED_FILES = [
     "Dockerfile",
     ".dockerignore",
     "docker-compose.yml",
+    "app/embedding_pipeline/__init__.py",
+    "app/embedding_pipeline/schemas.py",
+    "app/embedding_pipeline/chunker.py",
+    "app/embedding_pipeline/embedder.py",
+    "app/embedding_pipeline/similarity.py",
+    "app/embedding_pipeline/service.py",
+    "app/embedding_pipeline/compare.py",
+    "app/embedding_pipeline/SANITY_CHECK.md",
+    "app/routers/embeddings.py",
+    "scripts/compare.py",
+    "data/budgets_sample.json",
 ]
 
 
@@ -157,13 +199,13 @@ def test_layers_outside_services_do_not_import_llm_or_cache_libraries(relative_p
 
 def test_only_services_and_config_import_litellm_and_redis():
     """Tasks 2.8 / 5.7: `litellm` and `redis` stay inside `app/services` and `app/config.py`."""
-    allowed = {"app/config.py"}
+    allowed = {"app/config.py": set(), "app/embedding_pipeline/embedder.py": {"openai"}}
     offenders = []
     for path in (REPO_ROOT / "app").rglob("*.py"):
         relative = path.relative_to(REPO_ROOT).as_posix()
-        if relative in allowed or relative.startswith("app/services/"):
+        if relative == "app/config.py" or relative.startswith("app/services/"):
             continue
-        if _imported_roots(path) & FORBIDDEN_OUTSIDE_SERVICES:
+        if _imported_roots(path) & FORBIDDEN_OUTSIDE_SERVICES - allowed.get(relative, set()):
             offenders.append(relative)
     assert offenders == []
 
@@ -171,10 +213,15 @@ def test_only_services_and_config_import_litellm_and_redis():
 def test_openai_and_anthropic_sdks_are_not_used_anywhere_in_the_app():
     """Design D1: the SDK adapters were removed; the app never imports the vendor SDKs.
 
-    The only exception is `app/services/moderation.py`, which builds the OpenAI client with a
-    short timeout that `litellm.moderation` accepts as `client` (structured output design D8).
+    Exceptions: `app/services/moderation.py`, which builds the OpenAI client with a short
+    timeout that `litellm.moderation` accepts as `client` (structured output design D8), and
+    `app/embedding_pipeline/embedder.py`, which calls the OpenAI embeddings API directly
+    (llm-provider / Scenario: Excepción acotada de los embeddings).
     """
-    allowed = {"app/services/moderation.py": {"openai"}}
+    allowed = {
+        "app/services/moderation.py": {"openai"},
+        "app/embedding_pipeline/embedder.py": {"openai"},
+    }
     offenders = []
     for path in [*(REPO_ROOT / "app").rglob("*.py"), REPO_ROOT / "streamlit_app.py"]:
         relative = path.relative_to(REPO_ROOT).as_posix()
@@ -338,7 +385,7 @@ def test_dockerignore_is_an_allowlist():
     ]
     assert lines[0] == "*"
     allowed = {line.removeprefix("!") for line in lines if line.startswith("!")}
-    assert allowed == {"pyproject.toml", "uv.lock", "app/"}
+    assert allowed == {"pyproject.toml", "uv.lock", "app/", "data/"}
     assert "**/__pycache__" in lines
 
 
@@ -457,3 +504,133 @@ def test_stress_test_pdf_fixtures_are_gitignored():
         timeout=30,
     )
     assert result.returncode == 0, "evals/stress/fixtures/*.pdf must be gitignored"
+
+
+# --- S06 live: data ingestion (ci-pipeline / Estructura y cobertura de la ingesta) ---
+
+INGESTION_FORBIDDEN_ROOTS = {"litellm", "instructor", "openai", "anthropic"}
+HEAVY_ROOTS = {"pandas", "pandera", "presidio_analyzer", "spacy", "faker"}
+# S07 (D13): the pipeline and the modules the API loads use the stdlib for vector maths.
+NUMERIC_ROOTS = {"numpy", "sklearn"}
+HEAVY_APP_PACKAGES = ("app.ingestion.cleaning", "app.ingestion.pii")
+
+# Modules (and subpackages) the API loads: the image does not install the `data` group.
+API_LOADED = [
+    "app/main.py",
+    "app/schemas.py",
+    "app/ingestion/__init__.py",
+    "app/ingestion/orchestrator.py",
+    "app/ingestion/jobs.py",
+    "app/ingestion/service.py",
+    "app/ingestion/architecture.py",
+]
+API_LOADED_PACKAGES = [
+    "app/routers",
+    "app/ingestion/catalog",
+    "app/ingestion/documents",
+    "app/ingestion/loaders",
+    "app/ingestion/parsers",
+    "app/embedding_pipeline",
+]
+
+
+def _api_loaded_paths() -> list[Path]:
+    paths = [REPO_ROOT / p for p in API_LOADED]
+    for package in API_LOADED_PACKAGES:
+        paths.extend(sorted((REPO_ROOT / package).rglob("*.py")))
+    return paths
+
+
+def test_ingestion_never_imports_services_prompts_or_llm_sdks():
+    """ci-pipeline / Estructura y cobertura de la ingesta (capas sin LLM)."""
+    paths = list((REPO_ROOT / "app/ingestion").rglob("*.py"))
+    assert len(paths) >= 25
+    for path in paths:
+        modules = _imported_modules(path)
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        assert not {m for m in modules if m.startswith(("app.services", "app.prompts"))}, relative
+        assert not _imported_roots(path) & INGESTION_FORBIDDEN_ROOTS, relative
+
+
+@pytest.mark.parametrize(
+    "path", _api_loaded_paths(), ids=lambda p: p.relative_to(REPO_ROOT).as_posix()
+)
+def test_api_loaded_modules_do_not_import_cleaning_pii_or_data_libraries(path):
+    """ci-pipeline / Scenario: La API importa una dependencia pesada."""
+    modules = _imported_modules(path)
+    assert not {m for m in modules if m.startswith(HEAVY_APP_PACKAGES)}, path.name
+    assert not _imported_roots(path) & HEAVY_ROOTS, path.name
+    assert not _imported_roots(path) & NUMERIC_ROOTS, path.name
+
+
+def test_api_loaded_rule_covers_the_expected_modules():
+    """ci-pipeline (la regla cubre el router, los subpaquetes y los módulos de la API)."""
+    names = {p.relative_to(REPO_ROOT).as_posix() for p in _api_loaded_paths()}
+    assert {
+        "app/routers/ingestion.py",
+        "app/ingestion/catalog/loader.py",
+        "app/ingestion/parsers/transcript_txt.py",
+        "app/ingestion/loaders/filesystem.py",
+        "app/ingestion/documents/models.py",
+        "app/ingestion/service.py",
+        "app/routers/embeddings.py",
+        "app/embedding_pipeline/similarity.py",
+        "app/embedding_pipeline/service.py",
+    } <= names
+    assert not any("cleaning" in n or "/pii/" in n for n in names)
+
+
+def test_importing_the_app_does_not_load_the_data_group_packages():
+    """ci-pipeline: `import app.main` in a clean process loads none of the heavy packages."""
+    code = (
+        "import sys, app.main; "
+        "heavy = ('pandas', 'pandera', 'presidio_analyzer', 'spacy', 'faker', "
+        "'app.ingestion.cleaning', 'app.ingestion.pii'); "
+        "print(sorted(m for m in sys.modules "
+        "if any(m == h or m.startswith(h + '.') for h in heavy)))"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in CONFIG_ENV_VARS}
+    env["OPENAI_API_KEY"] = "sk-fake"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
+# --- S07: embedding pipeline (ci-pipeline / Estructura y cobertura del pipeline) ---
+
+PIPELINE_FORBIDDEN_ROOTS = {
+    "litellm",
+    "instructor",
+    "anthropic",
+    "numpy",
+    "sklearn",
+    "scikit_learn",
+}
+
+
+def test_embedding_pipeline_only_embedder_imports_openai():
+    """ci-pipeline / Scenario: SDK fuera del embedder (y capas del pipeline sin LLM ni numpy)."""
+    paths = sorted((REPO_ROOT / "app/embedding_pipeline").rglob("*.py"))
+    assert {p.name for p in paths} >= {"embedder.py", "service.py", "chunker.py", "compare.py"}
+    for path in paths:
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        roots = _imported_roots(path)
+        assert not roots & PIPELINE_FORBIDDEN_ROOTS, relative
+        modules = _imported_modules(path)
+        assert not {m for m in modules if m.startswith(("app.services", "app.ingestion"))}, relative
+        if path.name == "embedder.py":
+            assert "openai" in roots
+        else:
+            assert "openai" not in roots, relative
+
+
+def test_embeddings_router_does_not_import_openai():
+    """ci-pipeline / Scenario: SDK fuera del embedder (router)."""
+    assert "openai" not in _imported_roots(REPO_ROOT / "app/routers/embeddings.py")
