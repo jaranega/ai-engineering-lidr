@@ -23,6 +23,7 @@ from litellm import Router as RealRouter
 from app.config import LITELLM_LOGGERS, Settings, get_settings
 from app.context.examples import ESTIMATION_EXAMPLES
 from app.domain import EstimationInput
+from app.embedding_pipeline.service import get_embedding_pipeline
 from app.estimation.compute import compute_estimate
 from app.estimation.examples import example_result
 from app.estimation.render import render_markdown
@@ -64,6 +65,8 @@ def _clear_caches() -> None:
     prompt_loader._environment.cache_clear()
     session_service_module.get_session_store.cache_clear()
     ingestion_service_module.get_ingestion_service.cache_clear()
+    get_embedding_pipeline.cache_clear()
+    # `get_token_encoding` is deliberately NOT cleared either: it is loaded once per process.
     # `build_analyzer` is deliberately NOT cleared: loading spaCy is the expensive step.
 
 

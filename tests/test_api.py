@@ -512,6 +512,7 @@ def test_openapi_documents_route_schemas_and_responses(client):
         "/api/v1/sessions/{session_id}/estimate",
         "/api/v1/ingestion/runs",
         "/api/v1/ingestion/jobs/{job_id}",
+        "/api/v1/embeddings/ingest",
     }
     runs = paths["/api/v1/ingestion/runs"]["post"]["responses"]
     assert {"202", "400", "404", "422", "503"} <= set(runs)
