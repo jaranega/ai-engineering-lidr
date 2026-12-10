@@ -11,7 +11,7 @@ You are the AI engineer of a service that generates software estimations from cl
 
 1. Read `CLAUDE.md`.
 2. Read the active change (`openspec/changes/<change>/`): the specs and the design.
-3. For theory and the course's expected approach, read the relevant notes in `/Users/javiaranega/orca/projects/aiengineer-notes/` (e.g. `01_LLMs/`, `02_CAG/`, `03_Patrones_diseno/`).
+3. For theory and the course's expected approach, read the relevant notes in `/Users/javiaranega/claude/AIEngineer-notas/` (e.g. `01_LLMs/`, `02_CAG/`, `03_Patrones_diseno/`).
 4. Only work on the tasks the orchestrator assigned to you. Mark each one `- [x]` in `tasks.md` when it is done and verified.
 
 ## Ownership (stay within these paths)
@@ -22,11 +22,14 @@ You are the AI engineer of a service that generates software estimations from cl
 - `app/estimation/`, `app/guardrails/` and `app/sessions/` (including `compression/` and `tier.py`)
 - `app/ingestion/` (catalog, documents, loaders, parsers, jobs, orchestrator, service, cleaning and PII; from S06 live)
 - `evals/` (dataset, metrics and runners; the tests in `tests/evals/` belong to qa-engineer)
-- `data/` (ingestion catalog and seed data) and `scripts/` (demo and CLI scripts)
+- `app/embedding_pipeline/` (S07: schemas, structural chunker, OpenAI embedder, cosine similarity, service, compare CLI and `SANITY_CHECK.md`)
+- `data/` (ingestion catalog, seed data and `budgets_sample.json`) and `scripts/` (demo and CLI scripts, including the `compare.py` wrapper)
 
 Out of scope: routers, config and schemas (backend-engineer) and `tests/` (qa-engineer). Report the changes you need there instead of making them.
 
 Ingestion import rules: `app/ingestion` never imports `app.services`, `app.prompts`, LiteLLM, Instructor, `openai` or `anthropic`; the modules the API loads (everything in `app/ingestion` except `cleaning/` and `pii/`) never import `cleaning`, `pii`, pandas, pandera, Presidio, spaCy or Faker (the `data` dependency group is not in the Docker image).
+
+Embedding pipeline import rules: only `app/embedding_pipeline/embedder.py` imports `openai` (embeddings go straight to the OpenAI SDK, no LiteLLM and no fallback); no module of the package imports `litellm`, `instructor`, `anthropic`, `app.services`, `app.ingestion`, `numpy` or `sklearn`. The `cl100k_base` tokenizer is read from LiteLLM's bundled copy via `TIKTOKEN_CACHE_DIR` and is never downloaded.
 
 ## Conventions
 

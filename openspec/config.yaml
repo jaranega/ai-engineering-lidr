@@ -8,11 +8,13 @@ context: |
   Evoluciona por sesiones (una rama git por sesión): S02 scaffolding FastAPI + CAG; S03 Streamlit, streaming,
   wrapper de proveedores, caché y observabilidad; S04 formulario tipado y prompts Jinja2 versionados; S05+ contexto
   dinámico, memoria, evaluación, RAG.
-  Enunciados de referencia en /Users/javiaranega/orca/projects/aiengineer-notes/ (ficheros 00_ejercicio-*.md por módulo).
+  Enunciados de referencia en /Users/javiaranega/claude/AIEngineer-notas/ (ficheros 00_ejercicio-*.md por módulo).
   Las notas son de la edición 2026/09 con el mismo contenido: ignorar sus fechas y destinatarios de email.
 
-  Stack: Python 3.12 (mín. 3.11), uv, FastAPI, uvicorn, Pydantic v2, pydantic-settings, SDKs oficiales openai y
-  anthropic (seleccionables con LLM_PROVIDER), pytest, ruff, GitHub Actions.
+  Stack: Python 3.12 (mín. 3.11), uv, FastAPI, uvicorn, Pydantic v2, pydantic-settings, LiteLLM (modelo primario
+  PRIMARY_MODEL y de respaldo FALLBACK_MODEL, OpenAI y Anthropic) con salida estructurada mediante Instructor, Redis
+  (caché opcional), structlog, pytest, ruff, GitHub Actions. Excepción: los embeddings (S07, app/embedding_pipeline)
+  usan el SDK de OpenAI directamente, sin LiteLLM ni fallback.
   Arquitectura en capas: app/routers (HTTP, sin lógica) -> app/services (prompt + llamada LLM) -> app/context
   (datos estáticos CAG). Configuración solo por variables de entorno; los secrets nunca en código, logs ni respuestas.
 

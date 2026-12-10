@@ -13,6 +13,7 @@ Proyecto del programa **AI-Engineering 2026/10 (LIDR)**. Servicio que recibe la 
 | S05 directo | Memoria con anclas y resumen acumulativo, tier de audiencia dinámico, Actor-Critic-Boss opcional y evals deterministas (puesta al día antes de S06) | `session-06` |
 | S06 | Stress test del CAG: observación por turno (`turn_observed`), escenarios de carga y [`evals/stress/REPORT.md`](evals/stress/REPORT.md) con `results.csv` | `session-06` |
 | S06 directo | Ingesta de datos: catálogo de fuentes versionado, contrato `Document`, parsers JSON y TXT, API de ingesta con jobs en memoria, limpieza con pandas + pandera y seudonimización de PII con Presidio en español (puesta al día antes de S07) | `session-07` |
+| S07 | Pipeline de embeddings: chunking estructural de presupuestos JSON, `text-embedding-3-small` con el SDK de OpenAI, endpoint de ingesta sin persistencia, CLI de similitud coseno y [`SANITY_CHECK.md`](app/embedding_pipeline/SANITY_CHECK.md) | `session-07` |
 
 ## Arquitectura
 
@@ -635,6 +636,83 @@ uv run python scripts/demo_cleaning_s06.py
 PSEUDONYM_HASH_SALT=mi-sal uv run python scripts/demo_pii_s06.py   # sin la variable usa una sal de demo
 ```
 
+## Pipeline de embeddings (S07)
+
+Primer paso hacia la búsqueda semántica: convertir los presupuestos JSON en vectores. Todo vive en `app/embedding_pipeline/` y no toca la estimación ni la ingesta de S06. Los vectores **no se persisten**: el endpoint los devuelve en la respuesta y S08 los guardará en PostgreSQL con pgvector. Los datos de ejemplo son `data/budgets_sample.json` (15 presupuestos y 52 componentes, ficticios).
+
+**Chunking estructural.** Un componente del presupuesto es un chunk, sin troceo por tamaño ni solapamiento.
+
+- El texto empieza con una **cabecera de contexto** del presupuesto padre (resumen del proyecto, sector, año y tecnología principal), para que el componente se entienda solo. Después van el nombre, la descripción, el stack, la complejidad y las horas.
+- El nombre y el país del cliente no entran en el texto.
+- `chunk_id` es `{budget_id}::{component_id}`. Los identificadores solo admiten `[A-Za-z0-9._-]`, así que `::` nunca es ambiguo.
+- `metadata` lleva los campos filtrables (`budget_id`, `component_id`, `client_sector`, `main_technology`, `year`, `complexity` y `estimated_hours`) y no se embebe.
+- `token_count` se cuenta con `cl100k_base`, el tokenizador del modelo. Se lee de la copia que trae el paquete de LiteLLM, así que nunca se descarga.
+
+```text
+[Project: Mobile banking API with OAuth 2.0 authentication and PSD2 compliance]
+[Client sector: finance | Year: 2024 | Main tech: ruby_on_rails]
+
+Component: OAuth 2.0 authentication backend
+Description: Implementation of OAuth 2.0 flows (authorization code, refresh token) with JWT-based session management, multi-tenant token isolation, and rate limiting per client.
+Tech stack: ruby_on_rails, postgresql, redis
+Complexity: high
+Estimated hours: 120
+```
+
+**Embeddings.** `text-embedding-3-small` con 1536 dimensiones, llamado con el **SDK de OpenAI directamente**, sin LiteLLM ni fallback. Los vectores de modelos distintos no son comparables entre sí: un respaldo de otro proveedor mezclaría espacios vectoriales en el mismo índice (y Anthropic no tiene API de embeddings). El chat, Instructor y la moderación siguen pasando por LiteLLM.
+
+- Lotes de 100 textos por llamada, con un timeout de 30 s.
+- Ante un `RateLimitError` reintenta 3 veces, tras esperar 1, 2 y 4 s. Cualquier otro error falla a la primera.
+- Un log `embedding_batch_done` por lote, con recuentos, latencia y modelo. Nunca registra textos, vectores ni la key.
+- El coste se estima con el precio de lista: 0,02 USD por millón de tokens (comprobado el 2026-12-10).
+- La similitud coseno se calcula a mano con la stdlib, sin numpy ni scikit-learn.
+
+**Endpoint.** `POST /api/v1/embeddings/ingest` recibe `{"budgets": [...]}`, trocea, embebe y devuelve los chunks con sus vectores y unas estadísticas. Con el sample:
+
+```bash
+jq '{budgets: .}' data/budgets_sample.json \
+  | curl -s -X POST http://localhost:8000/api/v1/embeddings/ingest \
+      -H 'Content-Type: application/json' -d @- \
+  | jq '{stats, primer_chunk: (.chunks[0] | .embedding |= length)}'   # 52 vectores de 1536 floats: mejor no imprimirlos
+```
+
+También se puede probar desde `/docs` (etiqueta `embeddings`, *Try it out*), pegando el contenido del sample dentro de `{"budgets": [...]}`. Cada llamada es **real y de pago**: con el sample son 4126 tokens, unos 0,00008 USD (confirmado con una llamada real el 2026-12-10: 200, 52 chunks de 1536 dimensiones; detalle en [`SANITY_CHECK.md`](app/embedding_pipeline/SANITY_CHECK.md#prueba-manual-del-endpoint)).
+
+```json
+{
+  "chunks": [
+    {
+      "chunk_id": "BUD-2024-001::AUTH-001",
+      "text": "[Project: Mobile banking API with OAuth 2.0 authentication and PSD2 compliance]\n…",
+      "metadata": {"budget_id": "BUD-2024-001", "component_id": "AUTH-001", "client_sector": "finance", "main_technology": "ruby_on_rails", "year": 2024, "complexity": "high", "estimated_hours": 120},
+      "token_count": 106,
+      "embedding": [0.0123, -0.0456, "… 1536 valores"]
+    }
+  ],
+  "stats": {"total_budgets": 15, "total_chunks": 52, "total_tokens": 4126, "estimated_cost_usd": 0.00008252}
+}
+```
+
+`total_tokens` es la suma de los `token_count`, así que se conoce antes de llamar a la API y coincide con lo que factura OpenAI.
+
+| Respuesta | Cuándo |
+|---|---|
+| 422 (validación) | Cuerpo inválido: sin `budgets` o con la lista vacía, campos desconocidos, identificadores con caracteres no permitidos, o `budget_id` o `component_id` repetidos |
+| 422 `chunk_too_long` | Un chunk supera los 8191 tokens del modelo; devuelve `chunk_id`, `token_count` y `max_tokens`, sin llamar a la API |
+| 503 `embeddings_unavailable` | No hay `OPENAI_API_KEY` (la API arranca sin ella si el primario es de Anthropic). Se registra `embeddings_disabled` una vez; tras poner la key hay que reiniciar |
+| 500 `embedding_failed` | La API de embeddings falla (en un rate limit, tras los reintentos). El mensaje es genérico y el log solo lleva el tipo de error y el status |
+
+**CLI de similitud coseno.** Embebe dos textos e imprime ambos y `Cosine similarity: 0.xxxx`; los logs van a stderr. Sale con 0 si todo va bien, con 2 ante un error de uso o de configuración (también sin `OPENAI_API_KEY`) y con 1 si falla la API.
+
+```bash
+uv run python scripts/compare.py --text-a "Pasarela de pagos con Stripe" --text-b "Integración de cobros con tarjeta"   # fuera de Docker
+docker compose exec api python -m app.embedding_pipeline.compare --text-a "Pasarela de pagos con Stripe" --text-b "Integración de cobros con tarjeta"   # dentro
+```
+
+`scripts/` no entra en la imagen, así que dentro del contenedor se ejecuta el módulo, en el que `scripts/compare.py` delega. Cada ejecución hace **dos llamadas reales** (de pago, de muy pocos tokens) y necesita `OPENAI_API_KEY`: fuera de Docker la lee del `.env`, y dentro, del `env_file` de `docker-compose.yml`.
+
+Los valores reales de las tres parejas del enunciado (cercana, no relacionada y genérica), con su comentario, están en [`app/embedding_pipeline/SANITY_CHECK.md`](app/embedding_pipeline/SANITY_CHECK.md).
+
 ## Tests y calidad
 
 ```bash
@@ -649,6 +727,15 @@ Los tests de `tests/prompts/` comprueban los templates sin llamar al modelo (los
 Los tests no usan API keys reales ni hacen llamadas de red: el proveedor se sustituye por un doble mediante `dependency_overrides` en la API, y en la app Streamlit, que se ejecuta sin navegador con `streamlit.testing.v1.AppTest`, con `httpx.Client` sustituido por un transporte simulado. El proveedor LiteLLM se prueba con un doble del Router y con tests de contrato sobre un `Router` real con `mock_response`; Redis se sustituye por `fakeredis`. Un fixture bloquea cualquier conexión de red y los tests no leen el `.env` local. La CI (`.github/workflows/ci.yml`) ejecuta en cada push y PR: `uv sync --locked`, ruff (lint y formato), pytest y `openspec validate --all --strict`, y en paralelo un job `docker` con `docker build` y `docker compose config`.
 
 ## Desviaciones respecto al enunciado
+
+### S07 (pipeline de embeddings)
+
+- **Ruta `POST /api/v1/embeddings/ingest`**, no `POST /embeddings/ingest`: todas las rutas de negocio cuelgan de `/api/v1` (decisión del usuario).
+- **El router vive en `app/routers/embeddings.py`**, no en `embedding_pipeline/router.py`, como el resto de routers del proyecto (decisión del usuario). La orquestación va en un servicio (`EmbeddingPipeline`), no en el router.
+- **La CLI dentro de Docker es `python -m app.embedding_pipeline.compare`**, no `python scripts/compare.py`: `scripts/` está fuera de la imagen por spec, y `scripts/compare.py` delega en el módulo. El servicio se llama `api`, no `servicio_ia`.
+- **Tests con un cliente de OpenAI simulado**, aunque el enunciado no los pide: es la convención del proyecto (decisión del usuario). Nunca llaman a la API real.
+- **Rama `session-07`**, no `session-07/pre-exercise`: una rama por sesión (decisión del usuario).
+- **503 sin `OPENAI_API_KEY`**: el enunciado no fija la respuesta. La API arranca sin key, como con la moderación, y el endpoint lo indica en lugar de dar un 500.
 
 ### S06 directo (ingesta, limpieza y PII; puesta al día en `session-07`)
 
