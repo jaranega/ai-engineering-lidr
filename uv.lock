@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
@@ -15,11 +15,13 @@ resolution-markers = [
 name = "aiengineering-project"
 version = "0.1.0"
 source = { virtual = "." }
+default-groups = ["data", "dev", "ui"]
 dependencies = [
     { name = "fastapi" },
     { name = "instructor" },
     { name = "jinja2" },
     { name = "litellm" },
+    { name = "openai" },
     { name = "pydantic-settings" },
     { name = "pypdf" },
     { name = "python-docx" },
@@ -28,6 +30,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "redis" },
     { name = "structlog" },
+    { name = "tiktoken" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -58,6 +61,7 @@ requires-dist = [
     { name = "instructor", specifier = "==1.17.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "litellm", specifier = "==1.106.4" },
+    { name = "openai", specifier = ">=2.54" },
     { name = "pydantic-settings", specifier = ">=2.16.1" },
     { name = "pypdf", specifier = ">=7.0.1" },
     { name = "python-docx", specifier = ">=1.2.0" },
@@ -66,6 +70,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "redis", specifier = ">=8.1.0" },
     { name = "structlog", specifier = ">=26.1.0" },
+    { name = "tiktoken", specifier = ">=0.14" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]
 
